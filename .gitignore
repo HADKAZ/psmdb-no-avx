@@ -1,0 +1,4 @@
+[object Promise]
+# CI / local build artefacts
+bazel-cache/
+out/

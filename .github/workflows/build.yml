@@ -1,0 +1,249 @@
+name: Build and release Percona Server for MongoDB without AVX
+
+# Tags use Percona's own format: psmdb-<mongo version>-<percona release>, e.g. psmdb-8.0.38-16.
+# A full build can exceed the 6h GitHub Actions job limit, so the Bazel cache is stored in GHCR
+# (not actions/cache) after every attempt, and the workflow re-dispatches itself until the
+# build completes.
+
+on:
+  push:
+    tags: ['psmdb-*']
+  workflow_dispatch:
+    inputs:
+      psmdb_version:
+        description: 'Percona version to build (e.g. 8.0.38-16 or psmdb-8.0.38-16)'
+        required: true
+        type: string
+      attempt:
+        description: 'Attempt number (set automatically by the continuation runs)'
+        required: false
+        default: '1'
+        type: string
+
+env:
+  REGISTRY: ghcr.io
+  # Bazel gets this long per attempt; the rest of the 360 min job limit is kept for
+  # setup, cache restore and cache upload.
+  BUILD_TIMEOUT_MIN: '290'
+  # Attempts before giving up (each attempt resumes from the cache of the previous one).
+  MAX_ATTEMPTS: '6'
+  NUM_JOBS: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.event_name == 'workflow_dispatch' && inputs.psmdb_version || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Set the repository variable RUNNER_LABEL to a larger runner to build faster.
+    runs-on: ${{ vars.RUNNER_LABEL || 'ubuntu-latest' }}
+    timeout-minutes: 355
+    permissions:
+      contents: write   # create the release
+      packages: write   # push image + cache
+      actions: write    # re-dispatch continuation runs
+
+    steps:
+      - name: Determine version
+        id: version
+        env:
+          RAW: ${{ github.event_name == 'workflow_dispatch' && inputs.psmdb_version || github.ref_name }}
+        run: |
+          VERSION="${RAW#psmdb-}"
+          if ! [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)-[0-9]+$ ]]; then
+            echo "::error::'$RAW' is not a Percona version like 8.0.38-16 or psmdb-8.0.38-16"
+            exit 1
+          fi
+          {
+            echo "full=$VERSION"
+            echo "mongo=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+            echo "minor=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"
+            echo "major=${BASH_REMATCH[1]}"
+            echo "tag=psmdb-$VERSION"
+            echo "repo=${GITHUB_REPOSITORY,,}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Prepare disk (work dir on /mnt)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force
+          sudo mkdir -p /mnt/work && sudo chown "$USER" /mnt/work
+          echo "WORK=/mnt/work" >> "$GITHUB_ENV"
+          df -h / /mnt
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: oras-project/setup-oras@v1
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build builder image (sources + patch)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: builder
+          load: true
+          push: false
+          tags: psmdb-builder:ci
+          build-args: PSMDB_VERSION=${{ steps.version.outputs.full }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ steps.version.outputs.repo }}/builder-cache:${{ steps.version.outputs.full }}
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ steps.version.outputs.repo }}/builder-cache:${{ steps.version.outputs.full }},mode=max
+
+      - name: Restore Bazel cache from GHCR
+        env:
+          CACHE_REPO: ${{ env.REGISTRY }}/${{ steps.version.outputs.repo }}/bazel-cache
+          VERSION: ${{ steps.version.outputs.full }}
+        run: |
+          mkdir -p "$WORK/bazel-cache" "$WORK/bazel-out" "$WORK/out" "$WORK/restore"
+          # The cache is a chain of delta archives tagged <version>.<run id>. Restore every delta
+          # of this version; for a new version fall back to the chain of the newest other one.
+          tags="$(oras repo tags "$CACHE_REPO" 2>/dev/null || true)"
+          chain="$(grep -E "^${VERSION//./\\.}\\.[0-9]+$" <<<"$tags" | sort -t. -k4 -n || true)"
+          seeded=0
+          if [ -z "$chain" ]; then
+            seeded=1
+            prev="$(grep -E '^[0-9]+\.[0-9]+\.[0-9]+-[0-9]+\.[0-9]+$' <<<"$tags" | sed -E 's/\.[0-9]+$//' | sort -uV | tail -n1 || true)"
+            if [ -n "$prev" ]; then
+              chain="$(grep -E "^${prev//./\\.}\\.[0-9]+$" <<<"$tags" | sort -t. -k4 -n)"
+            fi
+          fi
+          for tag in $chain; do
+            echo "Restoring $CACHE_REPO:$tag"
+            rm -rf "$WORK/restore"/*
+            oras pull "$CACHE_REPO:$tag" -o "$WORK/restore"
+            cat "$WORK"/restore/delta.tar.zst.part-* | zstd -d -T0 | tar -x -C "$WORK/bazel-cache"
+          done
+          rm -rf "$WORK/restore"
+          # Files newer than this marker are what this run adds. A version seeded from another
+          # version's chain uploads everything in its first delta so its own chain is complete.
+          if [ "$seeded" = 1 ]; then touch -d @0 "$WORK/.restored"; else touch "$WORK/.restored"; fi
+          du -sh "$WORK/bazel-cache"
+
+      - name: Compile mongod and mongos
+        id: compile
+        run: |
+          set +e
+          docker run --rm --init \
+            -e BUILD_TIMEOUT="${BUILD_TIMEOUT_MIN}m" \
+            -e NUM_JOBS="${NUM_JOBS}" \
+            -v "$WORK/bazel-cache:/bazel-cache" \
+            -v "$WORK/bazel-out:/root/.cache/bazel" \
+            -v "$WORK/out:/out" \
+            psmdb-builder:ci
+          rc=$?
+          set -e
+          case "$rc" in
+            0) status=done ;;
+            124|137) status=timeout ;;
+            *) status=failed ;;
+          esac
+          echo "rc=$rc status=$status"
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+
+      - name: Save Bazel cache delta to GHCR
+        if: always()
+        env:
+          CACHE_REPO: ${{ env.REGISTRY }}/${{ steps.version.outputs.repo }}/bazel-cache
+          VERSION: ${{ steps.version.outputs.full }}
+        run: |
+          [ -f "$WORK/.restored" ] || exit 0
+          cd "$WORK"
+          sudo find bazel-cache -type f -newer .restored > new-files.txt
+          if [ ! -s new-files.txt ]; then
+            echo "No new cache entries; nothing to upload."
+            exit 0
+          fi
+          wc -l new-files.txt
+          mkdir -p cache-upload
+          # Only the objects added by this run, zstd level 1, split in 2 GiB parts to stay below
+          # registry layer size limits.
+          sudo tar -c --files-from=new-files.txt | zstd -T0 -1 | split -b 2G -d -a 3 - cache-upload/delta.tar.zst.part-
+          cd cache-upload
+          oras push "$CACHE_REPO:$VERSION.$GITHUB_RUN_ID" \
+            --artifact-type application/vnd.psmdb-no-avx.bazel-cache-delta \
+            ./delta.tar.zst.part-*
+          du -sh .
+
+      - name: Continue in a new run
+        if: steps.compile.outputs.status == 'timeout'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTEMPT: ${{ github.event_name == 'workflow_dispatch' && inputs.attempt || '1' }}
+          VERSION: ${{ steps.version.outputs.full }}
+        run: |
+          next=$((ATTEMPT + 1))
+          if [ "$next" -gt "$MAX_ATTEMPTS" ]; then
+            echo "::error::Build still incomplete after $ATTEMPT attempts; the cache is saved, re-dispatch manually to keep going."
+            exit 1
+          fi
+          echo "Build timed out; cache saved. Starting attempt $next."
+          gh workflow run build.yml --ref "$GITHUB_REF_NAME" -f psmdb_version="$VERSION" -f attempt="$next"
+
+      - name: Fail on build error
+        if: steps.compile.outputs.status == 'failed'
+        run: |
+          echo "::error::Bazel build failed (see 'Compile mongod and mongos')."
+          exit 1
+
+      - name: Package binaries
+        if: steps.compile.outputs.status == 'done'
+        env:
+          VERSION: ${{ steps.version.outputs.full }}
+        run: |
+          sudo chown -R "$USER" "$WORK/out"
+          cp -r "$WORK/out" out
+          tar -czf "psmdb-no-avx-$VERSION-linux-amd64.tar.gz" -C out mongod mongos
+          sha256sum psmdb-no-avx-*.tar.gz > SHA256SUMS
+
+      - name: Extract image metadata
+        if: steps.compile.outputs.status == 'done'
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ steps.version.outputs.repo }}
+          flavor: latest=false
+          tags: |
+            type=raw,value=${{ steps.version.outputs.full }}
+            type=raw,value=${{ steps.version.outputs.mongo }}
+            type=raw,value=${{ steps.version.outputs.minor }}
+            type=raw,value=${{ steps.version.outputs.major }}
+            type=raw,value=latest
+
+      - name: Build and push runtime image
+        if: steps.compile.outputs.status == 'done'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: runtime
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: PSMDB_VERSION=${{ steps.version.outputs.full }}
+
+      - name: Create GitHub release
+        if: steps.compile.outputs.status == 'done'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.full }}
+          IMAGE: ${{ env.REGISTRY }}/${{ steps.version.outputs.repo }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "$TAG" \
+              --notes "Percona Server for MongoDB $VERSION built without AVX/AVX2.
+
+          Image: \`docker pull $IMAGE:$VERSION\`"
+          fi
+          gh release upload "$TAG" "psmdb-no-avx-$VERSION-linux-amd64.tar.gz" SHA256SUMS --clobber
