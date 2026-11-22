@@ -15,20 +15,20 @@ Requires an x86-64 CPU with SSE4.2 (Intel Nehalem / 2008 or newer, AMD Bulldozer
 
 ## Pull the images
 
-Images are published to GitHub Container Registry. Replace `<owner>` with the owner of this repository (lowercase):
+Images are published to GitHub Container Registry from [HADKAZ/psmdb-no-avx](https://github.com/HADKAZ/psmdb-no-avx):
 
 ```bash
-docker pull ghcr.io/<owner>/psmdb-no-avx:8.0.38-16   # exact Percona release
-docker pull ghcr.io/<owner>/psmdb-no-avx:8.0.38      # latest release of that MongoDB version
-docker pull ghcr.io/<owner>/psmdb-no-avx:8.0         # latest 8.0.x
-docker pull ghcr.io/<owner>/psmdb-no-avx:8           # latest 8.x
-docker pull ghcr.io/<owner>/psmdb-no-avx:latest      # most recently built release
+docker pull ghcr.io/hadkaz/psmdb-no-avx:8.0.38-16   # exact Percona release
+docker pull ghcr.io/hadkaz/psmdb-no-avx:8.0.38      # latest release of that MongoDB version
+docker pull ghcr.io/hadkaz/psmdb-no-avx:8.0         # latest 8.0.x
+docker pull ghcr.io/hadkaz/psmdb-no-avx:8           # latest 8.x
+docker pull ghcr.io/hadkaz/psmdb-no-avx:latest      # most recently built release
 ```
 
 If the package is private, log in first with a token that has `read:packages`:
 
 ```bash
-echo "$GITHUB_TOKEN" | docker login ghcr.io -u <github-user> --password-stdin
+echo "$GITHUB_TOKEN" | docker login ghcr.io -u HADKAZ --password-stdin
 ```
 
 Run it:
@@ -36,7 +36,7 @@ Run it:
 ```bash
 docker run -d --name mongodb -p 27017:27017 \
   -v mongodb-data:/data/db \
-  ghcr.io/<owner>/psmdb-no-avx:8.0.38-16
+  ghcr.io/hadkaz/psmdb-no-avx:8.0.38-16
 ```
 
 The entrypoint is `mongod --bind_ip_all`; extra arguments replace the default `CMD`. Data lives in `/data/db`, runs as uid/gid 999, and port 27017 is exposed.
@@ -62,7 +62,7 @@ A full psmdb build takes longer than the 6 hour GitHub Actions job limit on a st
 
 1. Bazel runs inside a builder container. Its disk cache, repository cache and output base are bind-mounted from `/mnt` (the runner's large disk).
 2. Bazel is stopped after `BUILD_TIMEOUT_MIN` (290 min), leaving time to upload the cache before the job limit.
-3. The cache is uploaded to GHCR at `ghcr.io/<owner>/psmdb-no-avx/bazel-cache` after every run, including failed and timed-out ones. Only the entries **added by that run** are uploaded (a delta, zstd level 1, split into 2 GiB parts), tagged `<version>.<run id>`. A run that added nothing uploads nothing.
+3. The cache is uploaded to GHCR at `ghcr.io/hadkaz/psmdb-no-avx/bazel-cache` after every run, including failed and timed-out ones. Only the entries **added by that run** are uploaded (a delta, zstd level 1, split into 2 GiB parts), tagged `<version>.<run id>`. A run that added nothing uploads nothing.
 4. A run restores every delta of its version in order. A new Percona version with no cache of its own is seeded from the newest other version's chain, and its first delta is a full snapshot so its chain stays complete. Unchanged third-party objects are reused across versions.
 5. If the build timed out, the workflow dispatches itself again (up to `MAX_ATTEMPTS`, default 6) and continues from the cache.
 6. When Bazel finishes, the runtime image is pushed and the release created.
