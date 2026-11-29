@@ -31,4 +31,6 @@ for b in mongod mongos; do
     test -n "$src"
     cp -L "$src" "/out/$b"
     strip --strip-debug "/out/$b"
+    # Must start on a CPU without AVX: catches AVX code from prebuilt static libraries, which -march misses.
+    qemu-x86_64 -cpu Nehalem "/out/$b" --version > /dev/null
 done

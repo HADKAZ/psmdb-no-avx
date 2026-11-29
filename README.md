@@ -8,7 +8,7 @@ The repository contains:
   - toolchain `-march=sandybridge` becomes `-march=nehalem`
   - mozjs: AVX2 flags and `SIMD_avx2.cpp` removed
   - aws-sdk-cpp / aws-c-common: AVX, AVX2, AVX512 and CLMUL code paths removed
-- `Dockerfile` and `scripts/build.sh` - Bazel build of `mongod` and `mongos`, and a slim runtime image
+- `Dockerfile` and `scripts/build.sh` - Bazel build of `mongod` and `mongos`, and a slim runtime image. The build links Debian's libstdc++ instead of the AVX-compiled static one in MongoDB's toolchain, and fails unless both binaries start on an emulated Nehalem CPU (QEMU)
 - `.github/workflows/build.yml` - the build and release pipeline
 
 Requires an x86-64 CPU with SSE4.2 (Intel Nehalem / 2008 or newer, AMD Bulldozer / 2011 or newer).

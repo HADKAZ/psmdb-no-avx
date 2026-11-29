@@ -19,6 +19,7 @@ RUN apt-get update -y && apt-get install -y \
         libncurses6 \
         libsasl2-dev \
         libssl-dev \
+        libstdc++-12-dev \
         python-dev-is-python3 \
         python3-pip \
         python3-venv \
@@ -26,6 +27,7 @@ RUN apt-get update -y && apt-get install -y \
         curl \
         git \
         pkg-config \
+        qemu-user \
     && rm -rf /var/lib/apt/lists/*
 
 # Percona release as <mongo version>-<percona release>, e.g. 8.0.38-16 (git tag psmdb-8.0.38-16)
@@ -45,6 +47,15 @@ WORKDIR /src
 # 3. aws-sdk-cpp: drop -mavx*, AVX2/AVX512/CLMUL intrinsics
 COPY psmdb_no_avx_patch.diff /psmdb_no_avx_patch.diff
 RUN patch -p1 < /psmdb_no_avx_patch.diff
+
+# libstdc++: MongoDB's prebuilt toolchain (GCC 11.3) ships a libstdc++.a compiled with AVX and links it
+# statically, so mongod dies at startup whatever -march says. Put Debian's baseline x86-64 libstdc++
+# (GCC 12, compatible with the 11.3 headers) first in the toolchain's -L list; both ship only the .a.
+RUN mkdir -p /opt/stdcxx && \
+    cp "$(g++ -print-file-name=libstdc++.a)" "$(g++ -print-file-name=libsupc++.a)" /opt/stdcxx/ && \
+    sed -i 's|^COMMON_LINK_FLAGS = |COMMON_LINK_FLAGS = ["/opt/stdcxx"] + |' \
+        bazel/toolchains/cc/mongo_linux/mongo_toolchain_flags_v4.bzl && \
+    grep -c '^COMMON_LINK_FLAGS = \["/opt/stdcxx"\]' bazel/toolchains/cc/mongo_linux/mongo_toolchain_flags_v4.bzl
 
 # Bazel's execroot links src -> /src and the Mongo GCC resolves mlib/user-check.h to that real
 # path, which Bazel rejects (absolute path inclusion). Declare the workspace root as a builtin
